@@ -614,8 +614,13 @@ export function parseSnapshot(text: string): Snapshot {
       slug: p.slug,
       name: p.name,
       category: typeof p.category === 'string' ? p.category : null,
+      // The chain list is a set, not a sequence: the breadth multiplier counts
+      // distinct chains and the farm plan names chains[1] as a second chain, so a
+      // repeated entry must not count twice or tell the farmer to repeat a deposit
+      // on the chain it is already on. First-seen order is kept, so the run stays
+      // deterministic on any snapshot.
       chains: Array.isArray(p.chains)
-        ? p.chains.filter((c): c is string => typeof c === 'string')
+        ? [...new Set(p.chains.filter((c): c is string => typeof c === 'string'))]
         : [],
       tvl_usd: p.tvl_usd,
       change_7d:
