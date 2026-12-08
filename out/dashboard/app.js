@@ -9,7 +9,7 @@
   if (!DATA) return;
   var app = document.getElementById('board');
   var M = DATA.model;
-  var state = { q: '', category: 'all', chain: 'all', tab: 'pre-token', sort: 'expected', dir: -1, selected: null, watch: false, gw: M.growth_weight, ms: 1, compare: [] };
+  var state = { q: '', category: 'all', chain: 'all', tab: 'pre-token', sort: 'expected', dir: -1, selected: null, watch: false, gw: M.growth_weight, ms: 1, compare: [], refit: null };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -36,13 +36,141 @@
   // the sandbox's growth weight and multiple scale, so the page's code and the board's
   // data are visibly the same arithmetic. With the sandbox at its defaults the number
   // matches board.json exactly. Expected value is implied value times launch odds.
-  function expectedOf(row, gw, ms) {
+  function expectedOf(row, gw, ms, fit) {
+    var f = fit || fittedOf(row);
     var growth = Math.min(M.growth_cap, Math.max(M.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
     var growthMult = 1 + (growth / 100) * gw;
-    var implied = Math.max(1, Math.round(row.tvl_usd * row.multiple * ms * growthMult * row.maturity_multiplier * row.breadth_multiplier));
-    return Math.max(1, Math.round(implied * row.launch_odds));
+    var implied = Math.max(1, Math.round(row.tvl_usd * f.multiple * ms * growthMult * row.maturity_multiplier * row.breadth_multiplier));
+    return Math.max(1, Math.round(implied * f.odds));
   }
-  function sandboxChanged() { return state.gw !== M.growth_weight || state.ms !== 1; }
+  function sandboxChanged() { return state.gw !== M.growth_weight || state.ms !== 1 || state.refit !== null; }
+  function refitActive() { return state.refit !== null; }
+  // A row's fitted values: the refit overrides when one has run, else the submitted ones.
+  function fittedOf(row) {
+    return state.refit && state.refit.rows[row.slug] ? state.refit.rows[row.slug] : { multiple: row.multiple, odds: row.launch_odds };
+  }
+  function medianOf(sorted) {
+    var n = sorted.length;
+    if (n === 0) return NaN;
+    var mid = Math.floor(n / 2);
+    return n % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+  function huberFit(points) {
+    function ols(pts) {
+      var n = pts.length, mx = 0, my = 0, i, sxy = 0, sxx = 0;
+      for (i = 0; i < n; i++) { mx += Math.log(pts[i].tvl_usd); my += Math.log(pts[i].mcap_usd); }
+      mx /= n; my /= n;
+      for (i = 0; i < n; i++) { var dx = Math.log(pts[i].tvl_usd) - mx; sxy += dx * (Math.log(pts[i].mcap_usd) - my); sxx += dx * dx; }
+      var b = sxx === 0 ? 0 : sxy / sxx;
+      return { a: my - b * mx, b: b };
+    }
+    var fit = ols(points);
+    var a = fit.a, b = fit.b, it, i;
+    for (it = 0; it < 25; it++) {
+      var res = points.map(function (p) { return Math.log(p.mcap_usd) - (a + b * Math.log(p.tvl_usd)); });
+      var k = 1.345 * Math.max(1e-9, 1.4826 * medianOf(res.map(function (r) { return Math.abs(r); }).sort(function (x, y) { return x - y; })));
+      var w = res.map(function (r) { return Math.abs(r) <= k ? 1 : k / Math.abs(r); });
+      var sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+      points.forEach(function (p, idx) {
+        var x = Math.log(p.tvl_usd), y = Math.log(p.mcap_usd), wi = w[idx];
+        sw += wi; sx += wi * x; sy += wi * y; sxx += wi * x * x; sxy += wi * x * y;
+      });
+      var denom = sw * sxx - sx * sx;
+      if (denom === 0) break;
+      b = (sw * sxy - sx * sy) / denom;
+      a = (sy - b * sx) / sw;
+    }
+    return { a: a, b: b, n: points.length };
+  }
+  function ageBandOf(age) {
+    if (age === null || age === undefined) return 'unknown';
+    return age < 365 ? '<1y' : age < 730 ? '1-2y' : age < 1095 ? '2-3y' : age < 1825 ? '3-5y' : '>5y';
+  }
+  // Refit the multiple curve and the launch odds in the browser, from the live
+  // protocols and the protocol universe embedded in data.js.
+  function refitModel() {
+    var live = DATA.fit_live || [];
+    var curve = live.length >= 10 ? huberFit(live) : null;
+    var byCat = {};
+    var all = [];
+    live.forEach(function (p) {
+      var ratio = p.mcap_usd / p.tvl_usd;
+      if (!isFinite(ratio) || ratio <= 0) return;
+      all.push(ratio);
+      (byCat[p.category || 'Other'] = byCat[p.category || 'Other'] || []).push(ratio);
+    });
+    var overall = medianOf(all.slice().sort(function (x, y) { return x - y; }));
+    if (!isFinite(overall)) overall = 0.25;
+    function clampMult(m) { return Math.min(M.multiple_cap, Math.max(M.multiple_floor, m)); }
+    function curveMultiple(tvl) {
+      if (!curve) return NaN;
+      var m = Math.exp(curve.a + curve.b * Math.log(tvl)) / tvl;
+      return isFinite(m) ? clampMult(m) : NaN;
+    }
+    function medianMultiple(category) {
+      var sample = byCat[category || 'Other'];
+      if (sample && sample.length >= M.min_category_sample) return clampMult(medianOf(sample.slice().sort(function (x, y) { return x - y; })));
+      return overall;
+    }
+    // Odds refit: band rates and category factors from the whole universe.
+    var prots = DATA.fit_protocols || [];
+    var bands = {};
+    var cats = {};
+    var liveTotal = 0;
+    function tally(map, key, live) {
+      var r = map[key] || (map[key] = { live: 0, total: 0 });
+      r.total++;
+      if (live) r.live++;
+    }
+    prots.forEach(function (pr) {
+      tally(bands, ageBandOf(pr[0]), pr[2] === 1);
+      tally(cats, pr[1] || 'Other', pr[2] === 1);
+      if (pr[2] === 1) liveTotal++;
+    });
+    var overallRate = prots.length ? liveTotal / prots.length : 0;
+    var order = ['<1y', '1-2y', '2-3y', '3-5y', '>5y', 'unknown'];
+    var plateau = 0;
+    order.forEach(function (bd) {
+      var r = bands[bd];
+      if (r && r.total >= 10) plateau = Math.max(plateau, r.live / r.total);
+    });
+    var forward = {};
+    order.forEach(function (bd) {
+      var r = bands[bd];
+      var rate = r && r.total > 0 ? r.live / r.total : overallRate;
+      var f = rate >= plateau ? M.odds_floor : (plateau - rate) / (1 - rate);
+      // Round to 3 decimals, as the server's stored bandRates do — unrounded,
+      // the refit drifts by up to implied x 0.001 and stops reproducing the board.
+      forward[bd] = Math.round(Math.min(M.odds_cap, Math.max(M.odds_floor, f)) * 1000) / 1000;
+    });
+    function catFactor(key) {
+      var r = cats[key || 'Other'];
+      if (!r) return 1;
+      var f = ((r.live + M.odds_shrink_k * overallRate) / (r.total + M.odds_shrink_k)) / overallRate;
+      return Math.min(M.factor_cap, Math.max(M.factor_floor, f));
+    }
+    var rows = {};
+    var changed = 0;
+    var maxDiff = 0;
+    DATA.rows.forEach(function (row) {
+      var med = medianMultiple(row.category);
+      var cur = curveMultiple(row.tvl_usd);
+      var multiple = isNaN(cur) ? med : row.tvl_usd >= M.giant_tvl_usd ? clampMult(cur) : clampMult(Math.sqrt(cur * med));
+      var odds = Math.round(Math.min(M.odds_cap, Math.max(M.odds_floor, forward[ageBandOf(row.age_days)] * catFactor(row.category))) * 1000) / 1000;
+      rows[row.slug] = { multiple: multiple, odds: odds };
+      var expected = expectedOf(row, M.growth_weight, 1, rows[row.slug]);
+      if (expected !== row.implied_value_usd) {
+        changed++;
+        maxDiff = Math.max(maxDiff, Math.abs(expected - row.implied_value_usd));
+      }
+    });
+    var reranked = DATA.rows.slice().sort(function (x, y) {
+      return expectedOf(y, M.growth_weight, 1, rows[y.slug]) - expectedOf(x, M.growth_weight, 1, rows[x.slug]) || (x.slug < y.slug ? -1 : x.slug > y.slug ? 1 : 0);
+    });
+    var rankMoves = 0;
+    reranked.forEach(function (row, i) { if (row.rank !== i + 1) rankMoves++; });
+    return { curveA: curve ? curve.a : 0, curveB: curve ? curve.b : 0, plateau: plateau, rows: rows, changed: changed, maxDiff: maxDiff, rankMoves: rankMoves };
+  }
 
   function el(tag, attrs) {
     var node = document.createElement(tag);
@@ -131,9 +259,12 @@
       { text: actionFor(p, capital, chain) + extra, cost: '$' + capital + ' of capital and about $' + (capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' },
       { text: weeklyFor(p), cost: 'about $2 of gas a week', time: '10 minutes a week' },
       { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
+      { text: "Each week, add the week's gas to the farm log; stop and unwind if total gas passes the $" + p.farm_gas_usd + ' budget for these ' + p.farm_weeks + ' weeks.', cost: 'gas budget $' + p.farm_gas_usd + ' in total', time: '5 minutes a week' },
+      { text: "Each week, check the protocol's TVL and its points page; if TVL falls by more than half or the points stop accruing, unwind early instead of waiting out the plan.", cost: 'nothing to check', time: '5 minutes a week' },
       { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
       { text: 'Write the wallet, the dates and every transaction in a farm log, then unwind in the reverse order: claim, withdraw, close the position.', cost: 'nothing but the log', time: '5 minutes' },
-      { text: 'Expected farm value ' + evText + ' (implied ' + money(p.implied_raw_usd) + ' x ' + Math.round(p.launch_odds * 100) + '% launch odds x 5% airdrop pool, split among about 10,000 farmers): verdict ' + p.farm_verdict + ', about $' + Math.round(p.farm_net_per_hour) + ' an hour after $' + p.farm_gas_usd + ' of gas over ' + p.farm_hours.toFixed(1) + ' hours.', cost: 'the $' + capital + ' position is the stake', time: p.farm_weeks + ' weeks of farming' }
+      { text: 'Expected farm value ' + evText + ' (implied ' + money(p.implied_raw_usd) + ' x ' + Math.round(p.launch_odds * 100) + '% launch odds x 5% airdrop pool, split among about 10,000 farmers): verdict ' + p.farm_verdict + ', about $' + Math.round(p.farm_net_per_hour) + ' an hour after $' + p.farm_gas_usd + ' of gas over ' + p.farm_hours.toFixed(1) + ' hours.', cost: 'the $' + capital + ' position is the stake', time: p.farm_weeks + ' weeks of farming' },
+      { text: 'When the token launches or the snapshot is taken, claim only from the protocol\'s own page, record what arrived against the expected ' + evText + ', and close the position.', cost: 'one claim transaction', time: '15 minutes' }
     ].map(stepText);
   }
 
@@ -199,6 +330,30 @@
     );
   }
 
+  // The integrity strip: the evidence first, before the board. Every number here is
+  // computed by the program from this snapshot, and the model panel shows how each
+  // one was measured — including the ones that do not flatter the model.
+  function integrityStrip() {
+    var wf = DATA.walk_forward && DATA.walk_forward.folds;
+    var pl = DATA.placebo;
+    var f0 = wf && wf[0];
+    var f1 = wf && wf[1];
+    var items = [
+      ['Snapshot', DATA.as_of + ' · ' + DATA.universe.total + ' protocols accounted for'],
+      ['Walk-forward value', f0 ? 'median error ' + f0.value_med_pct_err + '% / ' + f1.value_med_pct_err + '% · AUC ' + f0.value_auc + ' / ' + f1.value_auc : 'n/a'],
+      ['Walk-forward odds', f0 ? 'Brier ' + f0.odds_brier + ' / ' + f1.odds_brier + ' vs base ' + f0.odds_base_brier + ' / ' + f1.odds_base_brier : 'n/a'],
+      ['Placebo test', pl ? 'shuffled labels: odds Brier ' + pl.odds_brier_ab + ' / ' + pl.odds_brier_ba + ' (base ' + pl.odds_base_ab + ' / ' + pl.odds_base_ba + '), AUC ' + pl.odds_auc_ab + ' / ' + pl.odds_auc_ba + ' — the fit collapses' : 'n/a'],
+      ['Deterministic', 'same snapshot, same board']
+    ];
+    return el('section', { class: 'panel integrity', 'aria-label': 'Integrity strip' },
+      el('h2', { text: 'The board, and how it was checked' }),
+      el('div', { class: 'strip' }, items.map(function (it) {
+        return el('div', { class: 'strip-item' }, el('span', { text: it[0] }), el('b', { text: it[1] }));
+      })),
+      el('p', { class: 'sub', text: 'No name is special-cased, no row hand-picked. Where a check is weak, the model panel says so.' })
+    );
+  }
+
   function lede() {
     var farm = DATA.rows.filter(function (r) { return r.farm_verdict === 'Farm'; }).length;
     var watch = DATA.rows.filter(function (r) { return r.farm_verdict === 'Watch'; }).length;
@@ -224,10 +379,14 @@
     var ms = el('input', { type: 'range', min: '0.5', max: '1.5', step: '0.05', value: String(state.ms), 'aria-label': 'Multiple scale' });
     gw.addEventListener('input', function () { state.gw = parseFloat(gw.value); gwOut.textContent = state.gw.toFixed(2); render(); });
     ms.addEventListener('input', function () { state.ms = parseFloat(ms.value); msOut.textContent = state.ms.toFixed(2) + 'x'; render(); });
-    var reset = el('button', { class: 'chip-btn', type: 'button', text: 'Reset model', onclick: function () { state.gw = M.growth_weight; state.ms = 1; render(); } });
+    var reset = el('button', { class: 'chip-btn', type: 'button', text: 'Reset model', onclick: function () { state.gw = M.growth_weight; state.ms = 1; state.refit = null; render(); } });
+    var refitBtn = el('button', { class: 'chip-btn', type: 'button', text: 'Refit model in browser', onclick: function () { state.refit = refitModel(); render(); } });
     var note = sandboxChanged()
       ? 'Sandbox active: the board below is re-ranked under your settings. The submitted board.json keeps the model as stated.'
       : 'At the defaults the page recomputes every row to the same number board.json carries.';
+    var refitNote = state.refit
+      ? 'Refitted here from the embedded data: curve log mcap = ' + state.refit.curveA.toFixed(3) + ' + ' + state.refit.curveB.toFixed(3) + ' x log TVL (submitted ' + DATA.model_fit.curve_a + ' + ' + DATA.model_fit.curve_b + ' x log TVL), plateau ' + state.refit.plateau.toFixed(3) + ' (submitted ' + DATA.odds_validation.plateau + '). ' + (state.refit.changed === 0 ? 'The refit reproduces the submitted board exactly.' : state.refit.changed + ' rows change expected value (largest ' + fmtUsd(state.refit.maxDiff) + '), ' + state.refit.rankMoves + ' ranks move.')
+      : 'Refit the model here: it relearns the curve and the odds from the embedded data and re-ranks the board; at the defaults it reproduces the submitted board.';
     return el('section', { class: 'panel sandbox' },
       el('h2', { text: 'Model sandbox: change the model, watch the board move' }),
       el('p', { class: 'sub', text: 'The multiple blends a size curve fitted on this snapshot\u2019s live-token protocols with each category\u2019s own live-token median; the sandbox scales it and the growth weight. ' + note }),
@@ -244,7 +403,8 @@
         el('div', { class: 'slider' }, el('label', null, el('span', { text: 'Growth weight' }), gwOut), gw),
         el('div', { class: 'slider' }, el('label', null, el('span', { text: 'Multiple scale' }), msOut), ms)
       ),
-      el('div', { class: 'chips' }, el('span', { html: 'Maturity peaks at <b>2 years</b> with no token, then fades' }), el('span', { html: 'Breadth adds up to <b>+10%</b> for multi-chain protocols' }), el('span', { html: 'Launch odds fall as a protocol ages with no token' }), reset)
+      el('div', { class: 'chips' }, el('span', { html: 'Maturity peaks at <b>2 years</b> with no token, then fades' }), el('span', { html: 'Breadth adds up to <b>+10%</b> for multi-chain protocols' }), el('span', { html: 'Launch odds fall as a protocol ages with no token' }), reset, refitBtn),
+      el('p', { class: 'sub', text: refitNote })
     );
   }
 
@@ -381,20 +541,45 @@
     );
   }
 
+  function walkForwardText() {
+    var wf = DATA.walk_forward && DATA.walk_forward.folds;
+    if (!wf || wf.length < 2) return 'Walk-forward validation was not computed for this snapshot.';
+    var f0 = wf[0], f1 = wf[1];
+    return 'Fit on older cohorts, tested on newer — listed before ' + f0.cut + ' (' + f0.train_n + ' protocols) tested on those listed after (' + f0.test_n + '), and the same at ' + f1.cut + ' (' + f1.train_n + ' / ' + f1.test_n + '). The value model survives the move: fitted on ' + f0.value_train_live + ' / ' + f1.value_train_live + ' live protocols, its median error on the later cohorts is ' + f0.value_med_pct_err + '% / ' + f1.value_med_pct_err + '% (within 2x ' + Math.round(f0.value_within_2x * 100) + '% / ' + Math.round(f1.value_within_2x * 100) + '%), AUC ' + f0.value_auc + ' / ' + f1.value_auc + ' on later multiples. The odds model does not: Brier ' + f0.odds_brier + ' / ' + f1.odds_brier + ' vs base ' + f0.odds_base_brier + ' / ' + f1.odds_base_brier + ', AUC ' + f0.odds_auc + ' / ' + f1.odds_auc + ' — barely better than guessing, because a fold fitted on older protocols has no young age bands, so its band rates fall back to the train base rate. The logistic below calibrates better across cohorts (Brier ' + f0.logistic_brier + ' / ' + f1.logistic_brier + ', AUC ' + f0.logistic_auc + ' / ' + f1.logistic_auc + '), but it loses the split-half test, so the board keeps the band-and-category odds.';
+  }
+
+  function placeboText() {
+    var pl = DATA.placebo;
+    if (!pl) return 'Placebo tests were not computed for this snapshot.';
+    return 'The split-half procedure, run on shuffled labels. With live/pre-token labels shuffled, the odds fit collapses to the base rate: Brier ' + pl.odds_brier_ab + ' / ' + pl.odds_brier_ba + ' against ' + pl.odds_base_ab + ' / ' + pl.odds_base_ba + ' for the base rate, AUC ' + pl.odds_auc_ab + ' / ' + pl.odds_auc_ba + ' — against the real fit\u2019s ' + DATA.odds_validation.brier_full_ab + ' / ' + DATA.odds_validation.brier_full_ba + ' and AUC ' + DATA.odds_validation.auc_full_ab + ' / ' + DATA.odds_validation.auc_full_ba + '. The value placebo is mixed: with market caps shuffled, the multiple lands within 2x for ' + Math.round(pl.value_within_2x_ab * 100) + '% / ' + Math.round(pl.value_within_2x_ba * 100) + '% (real ' + Math.round(DATA.model_fit.split_ab.blend_within_2x * 100) + '% / ' + Math.round(DATA.model_fit.split_ba.blend_within_2x * 100) + '%) and its median log error is ' + pl.value_med_log_ab + ' / ' + pl.value_med_log_ba + ' (real ' + DATA.model_fit.split_ab.blend_med_log_err + ' / ' + DATA.model_fit.split_ba.blend_med_log_err + '), beats the shuffle on log error, but its median percentage error, ' + pl.value_med_pct_ab + '% / ' + pl.value_med_pct_ba + '% shuffled against ' + DATA.model_fit.split_ab.blend_med_pct_err + '% / ' + DATA.model_fit.split_ba.blend_med_pct_err + '% real, does not discriminate: the TVL-to-market-cap relation is so dispersed that even a shuffled fit lands in the same error band. The value signal is weak; the board carries it in its bootstrap rank ranges.';
+  }
+
+  function logisticText() {
+    var lg = DATA.logistic;
+    if (!lg) return 'The logistic odds model was not computed for this snapshot.';
+    return 'A logistic regression (log TVL, log age, chain count, one-hot categories; L2 lambda ' + lg.lambda + ') was tried as a replacement for the band-and-category odds and not adopted: on the split-half test it scores Brier ' + lg.brier_ab + ' / ' + lg.brier_ba + ' and AUC ' + lg.auc_ab + ' / ' + lg.auc_ba + ', against the band-and-category odds\u2019 ' + DATA.odds_validation.brier_full_ab + ' / ' + DATA.odds_validation.brier_full_ba + ' and ' + DATA.odds_validation.auc_full_ab + ' / ' + DATA.odds_validation.auc_full_ba + '. It calibrates better across cohorts (walk-forward Brier ' + lg.wf_brier_1 + ' / ' + lg.wf_brier_2 + ', AUC ' + lg.wf_auc_1 + ' / ' + lg.wf_auc_2 + '), its smooth age term extrapolates where band rates cannot — but the board ranks on the split-half winner, so the advantage is reported, not used to justify a switch the held-out test does not support.';
+  }
+
   function modelPanel() {
     var f = DATA.model_fit;
     var o = DATA.odds_validation;
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How expected value is computed' }),
-      el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. The same program scores any snapshot, so a future snapshot with protocols that do not exist yet is ranked the same way: that is the radar, not a list.' }),
+      el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. The same program scores any snapshot, including protocols that do not exist yet: that is the radar, not a list.' }),
       el('div', { class: 'formula' },
         'expected = round( tvl_usd x multiple(fitted) x (1 + clamp(change_7d, ' + M.growth_floor + ', ' + M.growth_cap + ') / 100 x ' + M.growth_weight + ') x maturity(age) x breadth(chains) x launch_odds )'
       ),
-      el('p', { class: 'sub', text: 'Multiple: the geometric blend of a robust (Huber) log-log size curve fitted on this snapshot\u2019s ' + f.live_n + ' live-token protocols (log mcap = ' + f.curve_a + ' + ' + f.curve_b + ' x log TVL) and the category\u2019s own median mcap/TVL (snapshot median ' + DATA.overall_multiple + 'x where a category has fewer than ' + M.min_category_sample + ' live protocols), clamped to ' + M.multiple_floor + '\u2013' + M.multiple_cap + 'x. Maturity rises over the first ' + Math.round(M.maturity_peak_days / 365) + ' years with no token, then fades toward ' + M.maturity_tail_floor + 'x by year five. Breadth adds ' + (M.breadth_per_chain * 100) + '% per extra chain, up to ' + M.breadth_max_chains + '. Age is the time since the protocol was first listed; an unlisted age uses ' + M.unknown_age_days + ' days.' }),
+      el('p', { class: 'sub', text: 'Multiple: the geometric blend of a robust (Huber) log-log size curve fitted on this snapshot\u2019s ' + f.live_n + ' live-token protocols (log mcap = ' + f.curve_a + ' + ' + f.curve_b + ' x log TVL) and the category\u2019s own median mcap/TVL (snapshot median ' + DATA.overall_multiple + 'x where a category has fewer than ' + M.min_category_sample + ' live protocols), clamped to ' + M.multiple_floor + '\u2013' + M.multiple_cap + 'x. Maturity rises over the first ' + Math.round(M.maturity_peak_days / 365) + ' years with no token, then fades toward ' + M.maturity_tail_floor + 'x by year five. Breadth adds ' + (M.breadth_per_chain * 100) + '% per extra chain, up to ' + M.breadth_max_chains + '. An unlisted age uses ' + M.unknown_age_days + ' days.' }),
       el('h3', { text: 'Held-out tests, not just a formula' }),
-      el('p', { class: 'sub', text: 'The size curve was validated by split-half fitting: fit on one half of the live-token protocols (by slug parity), test on the other, both ways round. Median absolute error on the market cap: blend ' + f.split_ab.blend_med_pct_err + '% / ' + f.split_ba.blend_med_pct_err + '%, fitted curve ' + f.split_ab.curve_med_pct_err + '% / ' + f.split_ba.curve_med_pct_err + '%, category median alone ' + f.split_ab.median_med_pct_err + '% / ' + f.split_ba.median_med_pct_err + '%. The blend lands within 2x of the true market cap for ' + Math.round(f.split_ab.blend_within_2x * 100) + '% / ' + Math.round(f.split_ba.blend_within_2x * 100) + '% of held-out protocols (median log error ' + f.split_ab.blend_med_log_err + ' / ' + f.split_ba.blend_med_log_err + '). The launch odds were validated the same way: the age curve predicts whether a protocol has a token with a Brier score of ' + o.brier_age_ab + ' / ' + o.brier_age_ba + ' against ' + o.brier_base + ' for the base rate alone (lower is better). The full age-and-category odds (band rate times the category factor, shrunk toward the snapshot rate with ' + M.odds_shrink_k + ' pseudo-counts) score ' + o.brier_full_ab + ' / ' + o.brier_full_ba + ' against ' + o.brier_full_base + ' for the base rate. The board\u2019s launch odds then turn the cohort rate into one protocol\u2019s eventual-launch chance: the forward step is a stated assumption, not a fitted number \u2014 a band that has already launched at the plateau rate leaves its stragglers at the 0.05 floor.' }),
+      el('p', { class: 'sub', text: 'The size curve was validated by split-half fitting: fit on one half of the live-token protocols (by slug parity), test on the other, both ways round. Median absolute error on the market cap: blend ' + f.split_ab.blend_med_pct_err + '% / ' + f.split_ba.blend_med_pct_err + '%, fitted curve ' + f.split_ab.curve_med_pct_err + '% / ' + f.split_ba.curve_med_pct_err + '%, category median alone ' + f.split_ab.median_med_pct_err + '% / ' + f.split_ba.median_med_pct_err + '%. The blend lands within 2x of the true market cap for ' + Math.round(f.split_ab.blend_within_2x * 100) + '% / ' + Math.round(f.split_ba.blend_within_2x * 100) + '% of held-out protocols (median log error ' + f.split_ab.blend_med_log_err + ' / ' + f.split_ba.blend_med_log_err + '). The launch odds were validated the same way: the age curve predicts whether a protocol has a token with a Brier score of ' + o.brier_age_ab + ' / ' + o.brier_age_ba + ' against ' + o.brier_base + ' for the base rate alone (lower is better). The full age-and-category odds (band rate times the category factor, shrunk toward the snapshot rate with ' + M.odds_shrink_k + ' pseudo-counts) score ' + o.brier_full_ab + ' / ' + o.brier_full_ba + ' against ' + o.brier_full_base + ' for the base rate, with ROC AUC ' + o.auc_full_ab + ' / ' + o.auc_full_ba + ' (1 = perfect, 0.5 = no signal). The board\u2019s launch odds then turn the cohort rate into one protocol\u2019s eventual-launch chance: the forward step is a stated assumption, not a fitted number \u2014 a band that has already launched at the plateau rate leaves its stragglers at the 0.05 floor.' }),
+      el('h3', { text: 'Walk-forward: fit on older cohorts, test on newer' }),
+      el('p', { class: 'sub', text: walkForwardText() }),
+      el('h3', { text: 'Placebo tests: shuffled labels, same procedure' }),
+      el('p', { class: 'sub', text: placeboText() }),
+      el('h3', { text: 'A logistic odds model was tried — and not adopted' }),
+      el('p', { class: 'sub', text: logisticText() }),
       el('h3', { text: 'Farm economics' }),
-      el('p', { class: 'sub', text: 'A farm\u2019s expected value is implied x launch odds x ' + Math.round(DATA.farm_assumptions.pool_share * 100) + '% (the share of the implied value assumed to go to farmers) split among about ' + DATA.farm_assumptions.farmers.toLocaleString('en-US') + ' farmers. Gas is $' + DATA.farm_assumptions.gas_base_usd + ' plus $' + DATA.farm_assumptions.gas_per_week_usd + ' a week; hours are 0.5 plus a sixth of an hour a week. Verdict: Farm at $' + DATA.farm_assumptions.farm_threshold_per_hour + ' an hour or more after gas, Watch at $' + DATA.farm_assumptions.watch_threshold_per_hour + ' or more, else Skip. The assumptions are stated so a reader can redo the arithmetic.' })
+      el('p', { class: 'sub', text: 'A farm\u2019s expected value is implied x launch odds x ' + Math.round(DATA.farm_assumptions.pool_share * 100) + '% (the share assumed to go to farmers) split among about ' + DATA.farm_assumptions.farmers.toLocaleString('en-US') + ' farmers. Gas is $' + DATA.farm_assumptions.gas_base_usd + ' plus $' + DATA.farm_assumptions.gas_per_week_usd + ' a week; hours are 0.5 plus a sixth of an hour a week. Verdict: Farm at $' + DATA.farm_assumptions.farm_threshold_per_hour + ' an hour or more after gas, Watch at $' + DATA.farm_assumptions.watch_threshold_per_hour + ' or more, else Skip. The assumptions are stated so a reader can redo the arithmetic.' })
     );
   }
 
@@ -482,13 +667,19 @@
       el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', text: 'Close', onclick: function () { dialog.close(); } })
     ));
     var steps = farmSteps(row);
+    var fit = fittedOf(row);
     var recomputed = expectedOf(row, M.growth_weight, 1);
-    var implied = Math.max(1, Math.round(row.tvl_usd * row.multiple * (1 + (Math.min(M.growth_cap, Math.max(M.growth_floor, row.change_7d === null ? 0 : row.change_7d)) / 100) * M.growth_weight) * row.maturity_multiplier * row.breadth_multiplier));
+    var implied = Math.max(1, Math.round(row.tvl_usd * fit.multiple * (1 + (Math.min(M.growth_cap, Math.max(M.growth_floor, row.change_7d === null ? 0 : row.change_7d)) / 100) * M.growth_weight) * row.maturity_multiplier * row.breadth_multiplier));
+    var recomputeNote = recomputed === row.implied_value_usd
+      ? ' \u2014 the same number board.json carries.'
+      : (refitActive()
+        ? ' \u2014 the refitted value; board.json carries ' + fmtUsd(row.implied_value_usd) + '.'
+        : ' \u2014 which differs from the board: the data would be stale.');
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Expected value' }),
       el('div', { class: 'equation' },
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
-        el('div', null, el('span', { text: 'Fitted multiple' }), el('b', { class: 'num', text: fmtNum(row.multiple, 3) + 'x' })),
+        el('div', null, el('span', { text: 'Fitted multiple' }), el('b', { class: 'num', text: fmtNum(fit.multiple, 3) + 'x' })),
         el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: fmtPct(row.change_7d) })),
         el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: fmtNum(row.growth_multiplier, 4) })),
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
@@ -496,10 +687,10 @@
         el('div', null, el('span', { text: 'Chains' }), el('b', { class: 'num', text: String((row.chains || []).length) })),
         el('div', null, el('span', { text: 'Breadth multiplier' }), el('b', { class: 'num', text: fmtNum(row.breadth_multiplier, 4) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(implied) })),
-        el('div', null, el('span', { text: 'Launch odds' }), el('b', { class: 'num', text: Math.round(row.launch_odds * 100) + '%' })),
-        el('div', { class: 'total' }, el('span', { text: 'Expected value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
+        el('div', null, el('span', { text: 'Launch odds' }), el('b', { class: 'num', text: Math.round(fit.odds * 100) + '%' })),
+        el('div', { class: 'total' }, el('span', { text: 'Expected value' }), el('b', { class: 'num', text: fmtUsd(recomputed) }))
       ),
-      el('p', { class: 'sub', text: 'Multiple: ' + row.multiple_source + '. Odds: ' + row.odds_source + '. Rank range ' + row.rank_range[0] + '\u2013' + row.rank_range[1] + ' (200 bootstrap resamples). Recomputes as ' + fmtUsd(recomputed) + (recomputed === row.implied_value_usd ? ' \u2014 the same number board.json carries.' : ' \u2014 which differs from the board: the data would be stale.') })
+      el('p', { class: 'sub', text: 'Multiple: ' + row.multiple_source + '. Odds: ' + row.odds_source + '. Rank range ' + row.rank_range[0] + '\u2013' + row.rank_range[1] + ' (200 bootstrap resamples). Recomputes as ' + fmtUsd(recomputed) + recomputeNote })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm economics' }),
@@ -530,6 +721,7 @@
     app.textContent = '';
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
+    shell.appendChild(integrityStrip());
     shell.appendChild(lede());
     shell.appendChild(sandbox());
     shell.appendChild(controls());

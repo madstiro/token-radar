@@ -137,7 +137,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -273,6 +273,90 @@ export interface OddsValidation {
   brier_full_ab: number;
   brier_full_ba: number;
   brier_full_base: number;
+  /** The ROC AUC of the same full odds on the same held-out halves (1 = perfect
+   *  ranking of live over pre-token, 0.5 = no ranking signal). */
+  auc_full_ab: number;
+  auc_full_ba: number;
+}
+
+/** One walk-forward fold: fit on protocols listed before `cut`, test on those listed
+ *  on or after it. Age bands cannot transfer across folds (a fold fit on older
+ *  protocols has no young age bands to learn from), so the fold is the honest test
+ *  of whether a signal survives a change of cohort — and it is reported as such. */
+export interface WalkForwardFold {
+  cut: string;
+  train_n: number;
+  test_n: number;
+  /** Value model (the fitted multiple blend): fit on the fold's live protocols,
+   *  tested on the later cohort's live protocols. */
+  value_train_live: number;
+  value_test_live: number;
+  value_med_pct_err: number;
+  value_within_2x: number;
+  /** AUC of the predicted multiple as a ranker of the actual multiple (above the
+   *  train cohort's median multiple). */
+  value_auc: number;
+  /** Odds model (band rate times the shrunk category factor): Brier and AUC on the
+   *  later cohort, against the train cohort's base rate. */
+  odds_brier: number;
+  odds_base_brier: number;
+  odds_auc: number;
+  /** The logistic odds model (see LogisticValidation) on the same fold, for the
+   *  comparison the walk-forward test exists to make. */
+  logistic_brier: number;
+  logistic_auc: number;
+}
+
+/** Walk-forward validation, time-ordered by listing date, both folds. */
+export interface WalkForwardValidation {
+  folds: WalkForwardFold[];
+}
+
+/** Placebo tests: the same held-out split-half procedure, run on shuffled labels.
+ *  A fit that survives the shuffle has learned nothing; a fit that collapses to the
+ *  base rate on shuffled labels while beating it on real ones has learned something. */
+export interface PlaceboValidation {
+  /** Odds placebo: Brier and AUC of the band-and-category odds fitted on shuffled
+   *  live/pre-token labels, both split-half directions, against the shuffled base. */
+  odds_brier_ab: number;
+  odds_brier_ba: number;
+  odds_base_ab: number;
+  odds_base_ba: number;
+  odds_auc_ab: number;
+  odds_auc_ba: number;
+  /** Value placebo: the fitted multiple blend fitted on shuffled market caps, both
+   *  directions. Median % error does not discriminate here (the TVL-to-mcap relation
+   *  is so dispersed that even a shuffled fit lands in the same error band), so the
+   *  collapse is read on median log error and the within-2x share instead. */
+  value_med_pct_ab: number;
+  value_med_pct_ba: number;
+  value_within_2x_ab: number;
+  value_within_2x_ba: number;
+  value_med_log_ab: number;
+  value_med_log_ba: number;
+}
+
+/** The logistic odds model, tried as a replacement for the band-and-category odds
+ *  and NOT adopted: it does not beat radar-4's odds on the split-half test
+ *  (Brier 0.211/0.210 and AUC 0.739/0.724, against 0.188/0.208 and 0.785/0.729),
+ *  though it calibrates better across cohorts on the walk-forward folds (Brier
+ *  0.243/0.244 and AUC 0.647/0.615, against 0.356/0.357 and 0.568/0.545) — the band
+ *  rates cannot transfer to younger cohorts, which the walk-forward numbers show.
+ *  Its numbers are computed here and reported on the model panel, not hidden. */
+export interface LogisticValidation {
+  /** Features: log TVL, log age in days, chain count, and one-hot categories with
+   *  at least 20 protocols in the training set; L2 lambda 10, standardised features,
+   *  3,000 full-batch gradient-descent steps at learning rate 0.5. */
+  lambda: number;
+  adopted: boolean;
+  brier_ab: number;
+  brier_ba: number;
+  auc_ab: number;
+  auc_ba: number;
+  wf_brier_1: number;
+  wf_brier_2: number;
+  wf_auc_1: number;
+  wf_auc_2: number;
 }
 
 /** The whole 758-protocol universe, accounted for. */
@@ -308,6 +392,17 @@ export interface RadarData {
   overall_multiple: number;
   model_fit: ModelFit;
   odds_validation: OddsValidation;
+  /** Walk-forward validation (time-ordered by listing date), placebo tests, and the
+   *  logistic odds model that was tried and not adopted — all computed from this
+   *  snapshot by the same program, so the panel's numbers are the run's own. */
+  walk_forward: WalkForwardValidation;
+  placebo: PlaceboValidation;
+  logistic: LogisticValidation;
+  /** The live-token protocols the browser refit relearns the multiple from, and the
+   *  whole protocol universe (age, category, live-or-not) the browser refit relearns
+   *  the launch odds from: [age_days|null, category|null, live 0|1] per protocol. */
+  fit_live: { tvl_usd: number; mcap_usd: number; category: string | null }[];
+  fit_protocols: (number | string | null)[][];
   universe: Universe;
   giants: GiantRow[];
   farm_assumptions: {
@@ -597,6 +692,23 @@ export interface OddsModel {
   brier_base: number;
 }
 
+/** The ROC AUC of `scores` against binary outcomes `ys` (Mann-Whitney: the share of
+ *  live/pre-token pairs the score orders correctly, ties counted half). */
+export function aucScores(scores: number[], ys: number[]): number {
+  let pairs = 0;
+  let wins = 0;
+  for (let i = 0; i < scores.length; i++) {
+    for (let j = 0; j < scores.length; j++) {
+      if (ys[i] === 1 && ys[j] === 0) {
+        pairs++;
+        if (scores[i]! > scores[j]!) wins += 1;
+        else if (scores[i] === scores[j]) wins += 0.5;
+      }
+    }
+  }
+  return pairs === 0 ? NaN : wins / pairs;
+}
+
 /** The Brier score of an age-band rate table on a held-out half, against the base rate. */
 function brierFor(
   train: SnapshotProtocol[],
@@ -626,16 +738,15 @@ function brierFor(
   return { age: ageSum / test.length, base: baseSum / test.length };
 }
 
-/** The Brier score of the full age-and-category odds on a held-out half: the band rate
- *  times the shrunk category factor, against the base rate. This is the signal the
+/** The full age-and-category odds predictor fitted on `train`: the band rate times the
+ *  shrunk category factor, clamped to the model's odds range. This is the signal the
  *  board's launch odds are built from, before the forward step turns a cohort rate
  *  into one protocol's eventual-launch chance. */
-function brierForFull(
+export function oddsPredictor(
   train: SnapshotProtocol[],
-  test: SnapshotProtocol[],
   asOf: string,
   model: ModelConstants,
-): { full: number; base: number } {
+): (p: SnapshotProtocol) => number {
   const rates = new Map<string, { live: number; total: number }>();
   const cats = new Map<string, { live: number; total: number }>();
   let liveTotal = 0;
@@ -660,20 +771,45 @@ function brierForFull(
       ((r.live + model.odds_shrink_k * base) / (r.total + model.odds_shrink_k)) / base;
     return Math.min(model.factor_cap, Math.max(model.factor_floor, f));
   };
-  let fullSum = 0;
-  let baseSum = 0;
-  for (const p of test) {
-    const y = isPreToken(p) ? 0 : 1;
+  return (p: SnapshotProtocol): number => {
     const r = rates.get(ageBand(ageDays(asOf, p.listed_at)));
     const band = r !== undefined && r.total > 0 ? r.live / r.total : base;
-    const pr = Math.min(
+    return Math.min(
       model.odds_cap,
       Math.max(model.odds_floor, band * shrink(p.category ?? 'Other')),
     );
-    fullSum += (pr - y) * (pr - y);
-    baseSum += (base - y) * (base - y);
-  }
-  return { full: fullSum / test.length, base: baseSum / test.length };
+  };
+}
+
+/** The Brier score and AUC of the full age-and-category odds on a held-out half,
+ *  against the base rate. */
+function evaluateOdds(
+  train: SnapshotProtocol[],
+  test: SnapshotProtocol[],
+  asOf: string,
+  model: ModelConstants,
+): { full: number; base: number; auc: number } {
+  const predict = oddsPredictor(train, asOf, model);
+  const base = train.filter((p) => isPreToken(p) === false).length / train.length;
+  const scores = test.map(predict);
+  const ys = test.map((p) => (isPreToken(p) ? 0 : 1));
+  const full = scores.reduce((a, s, i) => a + (s - ys[i]!) ** 2, 0) / scores.length;
+  const baseBrier = ys.reduce((a, y) => a + (base - y) ** 2, 0) / ys.length;
+  return { full, base: baseBrier, auc: aucScores(scores, ys) };
+}
+
+/** The Brier score of the full age-and-category odds on a held-out half: the band rate
+ *  times the shrunk category factor, against the base rate. This is the signal the
+ *  board's launch odds are built from, before the forward step turns a cohort rate
+ *  into one protocol's eventual-launch chance. */
+function brierForFull(
+  train: SnapshotProtocol[],
+  test: SnapshotProtocol[],
+  asOf: string,
+  model: ModelConstants,
+): { full: number; base: number } {
+  const { full, base } = evaluateOdds(train, test, asOf, model);
+  return { full, base };
 }
 
 /** Build the launch-odds model from the snapshot's own record. */
@@ -732,6 +868,8 @@ export function oddsModel(snapshot: Snapshot, model: ModelConstants): OddsModel 
   const ba = brierFor(bHalf, aHalf, snapshot.as_of);
   const fab = brierForFull(aHalf, bHalf, snapshot.as_of, model);
   const fba = brierForFull(bHalf, aHalf, snapshot.as_of, model);
+  const eab = evaluateOdds(aHalf, bHalf, snapshot.as_of, model);
+  const eba = evaluateOdds(bHalf, aHalf, snapshot.as_of, model);
   const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
   return {
     bandRates,
@@ -744,6 +882,8 @@ export function oddsModel(snapshot: Snapshot, model: ModelConstants): OddsModel 
     brier_full_ab: round4(fab.full),
     brier_full_ba: round4(fba.full),
     brier_full_base: round4((fab.base + fba.base) / 2),
+    auc_full_ab: round4(eab.auc),
+    auc_full_ba: round4(eba.auc),
   };
 }
 
@@ -762,6 +902,289 @@ export function launchOdds(
   return {
     odds: Math.round(value * 1000) / 1000,
     source: `age ${band} ${forward.toFixed(2)} x ${protocol.category ?? 'Other'} ${factor.toFixed(2)}`,
+  };
+}
+
+/** The logistic odds model: log TVL, log age in days, chain count, and one-hot
+ *  categories with at least 20 protocols in the training set. Standardised features,
+ *  L2 lambda 10 on the non-intercept weights, 3,000 full-batch gradient-descent steps
+ *  at learning rate 0.5 — deterministic, no random start. */
+export function fitLogistic(
+  train: SnapshotProtocol[],
+  asOf: string,
+  lambda = 10,
+): (p: SnapshotProtocol) => number {
+  const ageOf = (p: SnapshotProtocol): number => ageDays(asOf, p.listed_at) ?? MODEL.unknown_age_days;
+  const counts = new Map<string, number>();
+  for (const p of train) {
+    const key = p.category ?? 'Other';
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const topCats = [...counts.entries()]
+    .filter(([, n]) => n >= 20)
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+    .map(([key]) => key);
+  const feat = (p: SnapshotProtocol): number[] => {
+    const f = [Math.log(p.tvl_usd), Math.log(ageOf(p) + 1), p.chains.length];
+    for (const c of topCats) f.push((p.category ?? 'Other') === c ? 1 : 0);
+    return f;
+  };
+  const X = train.map(feat);
+  const y = train.map((p) => (isPreToken(p) ? 0 : 1));
+  const d = X[0]!.length;
+  const mean = Array<number>(d).fill(0);
+  const sd = Array<number>(d).fill(0);
+  for (let j = 0; j < d; j++) {
+    mean[j] = X.reduce((a, r) => a + r[j]!, 0) / X.length;
+    sd[j] = Math.sqrt(X.reduce((a, r) => a + (r[j]! - mean[j]!) ** 2, 0) / X.length) || 1;
+  }
+  const Xs = X.map((r) => r.map((v, j) => (v - mean[j]!) / sd[j]!));
+  const w = Array<number>(d + 1).fill(0);
+  const lr = 0.5;
+  const n = X.length;
+  for (let it = 0; it < 3000; it++) {
+    const g = Array<number>(d + 1).fill(0);
+    for (let i = 0; i < n; i++) {
+      let z = w[0]!;
+      for (let j = 0; j < d; j++) z += w[j + 1]! * Xs[i]![j]!;
+      const pr = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+      const e = pr - y[i]!;
+      g[0] = g[0]! + e;
+      for (let j = 0; j < d; j++) g[j + 1] = g[j + 1]! + e * Xs[i]![j]!;
+    }
+    w[0] = w[0]! - (lr * g[0]!) / n;
+    for (let j = 1; j <= d; j++) w[j] = w[j]! - lr * (g[j]! / n + (lambda / n) * w[j]!);
+  }
+  return (p: SnapshotProtocol): number => {
+    const f = feat(p);
+    let z = w[0]!;
+    for (let j = 0; j < d; j++) z += w[j + 1]! * ((f[j]! - mean[j]!) / sd[j]!);
+    return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+  };
+}
+
+/** The logistic odds model's held-out numbers, split-half and walk-forward. It is
+ *  computed here so the panel reports it, but it is NOT the board's odds: on the
+ *  split-half test it does not beat the band-and-category odds (see LogisticValidation). */
+export function validateLogistic(snapshot: Snapshot, model: ModelConstants): LogisticValidation {
+  const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+  const aHalf = snapshot.protocols.filter((p) => slugParity(p.slug) === 0);
+  const bHalf = snapshot.protocols.filter((p) => slugParity(p.slug) === 1);
+  const evalLog = (
+    train: SnapshotProtocol[],
+    test: SnapshotProtocol[],
+  ): { brier: number; auc: number } => {
+    const predict = fitLogistic(train, snapshot.as_of, 10);
+    const scores = test.map(predict);
+    const ys = test.map((p) => (isPreToken(p) ? 0 : 1));
+    return {
+      brier: scores.reduce((s, v, i) => s + (v - ys[i]!) ** 2, 0) / scores.length,
+      auc: aucScores(scores, ys),
+    };
+  };
+  const ab = evalLog(aHalf, bHalf);
+  const ba = evalLog(bHalf, aHalf);
+  const wfs = WALK_FORWARD_CUTS.map((cut) => {
+    const train = snapshot.protocols.filter((p) => p.listed_at !== null && p.listed_at < cut);
+    const test = snapshot.protocols.filter((p) => p.listed_at !== null && p.listed_at >= cut);
+    return evalLog(train, test);
+  });
+  return {
+    lambda: 10,
+    adopted: false,
+    brier_ab: round4(ab.brier),
+    brier_ba: round4(ba.brier),
+    auc_ab: round4(ab.auc),
+    auc_ba: round4(ba.auc),
+    wf_brier_1: round4(wfs[0]!.brier),
+    wf_brier_2: round4(wfs[1]!.brier),
+    wf_auc_1: round4(wfs[0]!.auc),
+    wf_auc_2: round4(wfs[1]!.auc),
+  };
+}
+
+/** The walk-forward cutoffs: fit on protocols listed before the cut, test on those
+ *  listed on or after it. Protocols with no listing date are left out of both sides. */
+export const WALK_FORWARD_CUTS = ['2023-07-01', '2024-07-01'];
+
+/** Walk-forward validation of the value model and the odds model, time-ordered by
+ *  listing date. The odds fold is the hard one: a fold fit on older protocols has no
+ *  young age bands to learn from, so its band rates fall back to the train base rate
+ *  on most of the test cohort — the numbers say so, and the panel says so too. */
+export function validateWalkForward(snapshot: Snapshot, model: ModelConstants): WalkForwardValidation {
+  const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+  const round1pct = (n: number): number => Math.round(n * 1000) / 10;
+  const liveValued = (ps: SnapshotProtocol[]): SnapshotProtocol[] =>
+    ps.filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const folds = WALK_FORWARD_CUTS.map((cut) => {
+    const train = snapshot.protocols.filter((p) => p.listed_at !== null && p.listed_at < cut);
+    const test = snapshot.protocols.filter((p) => p.listed_at !== null && p.listed_at >= cut);
+    // Value: fit the multiple blend on the train cohort's live protocols, test on the later cohort.
+    const trainLive = liveValued(train);
+    const testLive = liveValued(test);
+    const fit = prepareFit(trainLive, model);
+    const errs = testLive.map((p) => {
+      const pred = p.tvl_usd * fittedMultiple(p, fit, model).multiple;
+      const actual = p.mcap_usd!;
+      return {
+        pct: Math.abs(pred - actual) / actual,
+        log: Math.abs(Math.log(pred) - Math.log(actual)),
+        within2: pred <= actual * 2 && pred >= actual / 2 ? 1 : 0,
+      };
+    });
+    const pcts = errs.map((e) => e.pct).sort((x, y) => x - y);
+    const trainMults = trainLive.map((p) => p.mcap_usd! / p.tvl_usd).sort((x, y) => x - y);
+    const trainMedian = trainMults[Math.floor(trainMults.length / 2)]!;
+    const valueScores = testLive.map((p) => fittedMultiple(p, fit, model).multiple);
+    const valueYs = testLive.map((p) => (p.mcap_usd! / p.tvl_usd > trainMedian ? 1 : 0));
+    // Odds: the band-and-category predictor, and the logistic for comparison.
+    const odds = evaluateOdds(train, test, snapshot.as_of, model);
+    const logPredict = fitLogistic(train, snapshot.as_of, 10);
+    const logScores = test.map(logPredict);
+    const logYs = test.map((p) => (isPreToken(p) ? 0 : 1));
+    const logBrier =
+      logScores.reduce((s, v, i) => s + (v - logYs[i]!) ** 2, 0) / logScores.length;
+    return {
+      cut,
+      train_n: train.length,
+      test_n: test.length,
+      value_train_live: trainLive.length,
+      value_test_live: testLive.length,
+      value_med_pct_err: round1pct(median(pcts)),
+      value_within_2x: round4(errs.reduce((s, e) => s + e.within2, 0) / errs.length),
+      value_auc: round4(aucScores(valueScores, valueYs)),
+      odds_brier: round4(odds.full),
+      odds_base_brier: round4(odds.base),
+      odds_auc: round4(odds.auc),
+      logistic_brier: round4(logBrier),
+      logistic_auc: round4(aucScores(logScores, logYs)),
+    };
+  });
+  return { folds };
+}
+
+/** Placebo tests: the split-half procedure run on shuffled labels. The odds placebo
+ *  shuffles live/pre-token labels; the value placebo shuffles market caps among the
+ *  live protocols. One seeded shuffle (the bootstrap's seed) for both. */
+export function validatePlacebo(snapshot: Snapshot, model: ModelConstants): PlaceboValidation {
+  const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+  const round1pct = (n: number): number => Math.round(n * 1000) / 10;
+  const rng = mulberry32(model.bootstrap_seed);
+  // Odds placebo: shuffle the labels, then fit the band-and-category predictor on one
+  // half and test on the other, both ways round.
+  const labels = snapshot.protocols.map((p) => (isPreToken(p) ? 0 : 1));
+  const shuffled = [...labels];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j]!, shuffled[i]!];
+  }
+  const labelOf = new Map(snapshot.protocols.map((p, i) => [p.slug, shuffled[i]!]));
+  const placeboPredictor = (
+    train: SnapshotProtocol[],
+  ): ((p: SnapshotProtocol) => number) => {
+    const rates = new Map<string, { live: number; total: number }>();
+    const cats = new Map<string, { live: number; total: number }>();
+    let liveTotal = 0;
+    for (const p of train) {
+      const b = ageBand(ageDays(snapshot.as_of, p.listed_at));
+      const r = rates.get(b) ?? { live: 0, total: 0 };
+      r.total++;
+      if (labelOf.get(p.slug) === 1) {
+        r.live++;
+        liveTotal++;
+      }
+      rates.set(b, r);
+      const key = p.category ?? 'Other';
+      const cr = cats.get(key) ?? { live: 0, total: 0 };
+      cr.total++;
+      if (labelOf.get(p.slug) === 1) cr.live++;
+      cats.set(key, cr);
+    }
+    const base = liveTotal / train.length;
+    const shrink = (key: string): number => {
+      const r = cats.get(key);
+      if (r === undefined) return 1;
+      const f =
+        ((r.live + model.odds_shrink_k * base) / (r.total + model.odds_shrink_k)) / base;
+      return Math.min(model.factor_cap, Math.max(model.factor_floor, f));
+    };
+    return (p: SnapshotProtocol): number => {
+      const r = rates.get(ageBand(ageDays(snapshot.as_of, p.listed_at)));
+      const band = r !== undefined && r.total > 0 ? r.live / r.total : base;
+      return Math.min(
+        model.odds_cap,
+        Math.max(model.odds_floor, band * shrink(p.category ?? 'Other')),
+      );
+    };
+  };
+  const evalPlaceboOdds = (
+    train: SnapshotProtocol[],
+    test: SnapshotProtocol[],
+  ): { brier: number; base: number; auc: number } => {
+    const predict = placeboPredictor(train);
+    const base = train.reduce((n, p) => n + labelOf.get(p.slug)!, 0) / train.length;
+    const scores = test.map(predict);
+    const ys = test.map((p) => labelOf.get(p.slug)!);
+    return {
+      brier: scores.reduce((s, v, i) => s + (v - ys[i]!) ** 2, 0) / scores.length,
+      base: ys.reduce((s, y) => s + (base - y) ** 2, 0) / ys.length,
+      auc: aucScores(scores, ys),
+    };
+  };
+  const aHalf = snapshot.protocols.filter((p) => slugParity(p.slug) === 0);
+  const bHalf = snapshot.protocols.filter((p) => slugParity(p.slug) === 1);
+  const oab = evalPlaceboOdds(aHalf, bHalf);
+  const oba = evalPlaceboOdds(bHalf, aHalf);
+  // Value placebo: shuffle market caps among the live protocols, then split-half.
+  const live = snapshot.protocols.filter(
+    (p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0,
+  );
+  const mcaps = live.map((p) => p.mcap_usd!);
+  for (let i = mcaps.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [mcaps[i], mcaps[j]] = [mcaps[j]!, mcaps[i]!];
+  }
+  const mcapOf = new Map(live.map((p, i) => [p.slug, mcaps[i]!]));
+  const evalPlaceboValue = (
+    train: SnapshotProtocol[],
+    test: SnapshotProtocol[],
+  ): { med_pct: number; within2: number; med_log: number } => {
+    const trainFake = train.map((p) => ({ ...p, mcap_usd: mcapOf.get(p.slug)! }));
+    const fit = prepareFit(trainFake, model);
+    const errs = test.map((p) => {
+      const actual = mcapOf.get(p.slug)!;
+      const pred = p.tvl_usd * fittedMultiple({ ...p, mcap_usd: actual }, fit, model).multiple;
+      return {
+        pct: Math.abs(pred - actual) / actual,
+        log: Math.abs(Math.log(pred) - Math.log(actual)),
+        within2: pred <= actual * 2 && pred >= actual / 2 ? 1 : 0,
+      };
+    });
+    const pcts = errs.map((e) => e.pct).sort((x, y) => x - y);
+    const logs = errs.map((e) => e.log).sort((x, y) => x - y);
+    return {
+      med_pct: round1pct(median(pcts)),
+      within2: round4(errs.reduce((s, e) => s + e.within2, 0) / errs.length),
+      med_log: round4(median(logs)),
+    };
+  };
+  const la = live.filter((p) => slugParity(p.slug) === 0);
+  const lb = live.filter((p) => slugParity(p.slug) === 1);
+  const vab = evalPlaceboValue(la, lb);
+  const vba = evalPlaceboValue(lb, la);
+  return {
+    odds_brier_ab: round4(oab.brier),
+    odds_brier_ba: round4(oba.brier),
+    odds_base_ab: round4(oab.base),
+    odds_base_ba: round4(oba.base),
+    odds_auc_ab: round4(oab.auc),
+    odds_auc_ba: round4(oba.auc),
+    value_med_pct_ab: vab.med_pct,
+    value_med_pct_ba: vba.med_pct,
+    value_within_2x_ab: vab.within2,
+    value_within_2x_ba: vba.within2,
+    value_med_log_ab: vab.med_log,
+    value_med_log_ba: vba.med_log,
   };
 }
 
@@ -1125,9 +1548,12 @@ function weeklyFor(p: SnapshotProtocol): string {
 }
 
 /**
- * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is
+ * A protocol's farm plan: ten steps, each an action with a cost and a time. The plan is
  * derived from the protocol's own record (category, chains, TVL, age, launch odds), never
- * from a hand-written list of names. The seventh step is the plan's own verdict: the
+ * from a hand-written list of names. The steps are costed end to end: the gas budget is
+ * the model's own gas figure, the weekly ledger watches it, the health check watches
+ * the protocol, and the last step closes the loop by recording what actually arrived
+ * against what the plan expected. The ninth step is the plan's own verdict: the
  * expected farm value, the gas and the hours behind it, and whether the row is worth
  * farming at all.
  */
@@ -1169,6 +1595,16 @@ export function farmSteps(
       time: `${hold} days`,
     },
     {
+      text: `Each week, add the week's gas to the farm log; stop and unwind if total gas passes the $${econ.gas} budget for these ${weeks} weeks.`,
+      cost: `gas budget $${econ.gas} in total`,
+      time: '5 minutes a week',
+    },
+    {
+      text: `Each week, check the protocol's TVL and its points page; if TVL falls by more than half or the points stop accruing, unwind early instead of waiting out the plan.`,
+      cost: 'nothing to check',
+      time: '5 minutes a week',
+    },
+    {
       text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.`,
       cost: 'no fee to check, and never pay to claim',
       time: '10 minutes',
@@ -1182,6 +1618,11 @@ export function farmSteps(
       text: `Expected farm value ${evText} (implied ${money(implied)} x ${Math.round(odds * 100)}% launch odds x 5% airdrop pool, split among about 10,000 farmers): verdict ${econ.verdict}, about $${Math.round(econ.netPerHour)} an hour after $${econ.gas} of gas over ${econ.hours.toFixed(1)} hours.`,
       cost: `the $${capital} position is the stake`,
       time: `${weeks} weeks of farming`,
+    },
+    {
+      text: `When the token launches or the snapshot is taken, claim only from the protocol's own page, record what arrived against the expected ${evText}, and close the position.`,
+      cost: 'one claim transaction',
+      time: '15 minutes',
     },
   ];
 }
@@ -1301,7 +1742,20 @@ export function buildRadar(
       brier_full_ab: odds.brier_full_ab,
       brier_full_ba: odds.brier_full_ba,
       brier_full_base: odds.brier_full_base,
+      auc_full_ab: odds.auc_full_ab,
+      auc_full_ba: odds.auc_full_ba,
     },
+    walk_forward: validateWalkForward(snapshot, model),
+    placebo: validatePlacebo(snapshot, model),
+    logistic: validateLogistic(snapshot, model),
+    fit_live: liveAll
+      .filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0)
+      .map((p) => ({ tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, category: p.category })),
+    fit_protocols: snapshot.protocols.map((p) => [
+      ageDays(snapshot.as_of, p.listed_at),
+      p.category,
+      isPreToken(p) ? 0 : 1,
+    ]),
     universe: {
       total: snapshot.protocols.length,
       ranked: board.length,
