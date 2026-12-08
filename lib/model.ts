@@ -26,7 +26,12 @@
 //   odds       = the launch odds: the snapshot's own launch curve by age band (the share of
 //                protocols listed that long ago that already have a token, turned into a
 //                forward odds against the curve's plateau), times the category's launch-rate
-//                ratio, clamped to [0.05, 0.95]. Validated by a split-half Brier score.
+//                ratio, shrunk toward the snapshot rate with 10 pseudo-counts so a thin
+//                category cannot swing the odds, clamped to [0.05, 0.95]. The age-and-category
+//                signal is validated by a split-half Brier score (see odds_validation); the
+//                forward step itself is a stated assumption, not a fitted number: it turns a
+//                cohort rate into one protocol's eventual-launch chance, so a band that has
+//                already launched at the plateau rate leaves its stragglers at the floor.
 //   expected   = max(1, round(implied x odds)): the board's ranked value, so the board ranks
 //                by value times the chance it ever launches.
 //
@@ -80,8 +85,9 @@ export interface ModelConstants {
   min_category_sample: number;
   /** A row this big in TVL is a giant: its multiple is capped at the fitted curve alone. */
   giant_tvl_usd: number;
-  /** A category needs this many live protocols before its median is used over the snapshot's. */
-  min_category_for_factor: number;
+  /** A category's launch-rate ratio is shrunk toward the snapshot rate with this many
+   *  pseudo-counts, so a thin category cannot swing the odds. */
+  odds_shrink_k: number;
   /** The launch-odds floor and ceiling, and the category-factor clamp. */
   odds_floor: number;
   odds_cap: number;
@@ -115,7 +121,7 @@ export const MODEL: ModelConstants = {
   multiple_cap: 0.8,
   min_category_sample: 3,
   giant_tvl_usd: 1_000_000_000,
-  min_category_for_factor: 10,
+  odds_shrink_k: 10,
   odds_floor: 0.05,
   odds_cap: 0.95,
   factor_floor: 0.25,
@@ -131,7 +137,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -262,6 +268,11 @@ export interface OddsValidation {
   brier_age_ab: number;
   brier_age_ba: number;
   brier_base: number;
+  /** The Brier score of the full age-and-category odds (band rate times the shrunk
+   *  category factor), the signal the board's launch odds are built from. */
+  brier_full_ab: number;
+  brier_full_ba: number;
+  brier_full_base: number;
 }
 
 /** The whole 758-protocol universe, accounted for. */
@@ -615,6 +626,56 @@ function brierFor(
   return { age: ageSum / test.length, base: baseSum / test.length };
 }
 
+/** The Brier score of the full age-and-category odds on a held-out half: the band rate
+ *  times the shrunk category factor, against the base rate. This is the signal the
+ *  board's launch odds are built from, before the forward step turns a cohort rate
+ *  into one protocol's eventual-launch chance. */
+function brierForFull(
+  train: SnapshotProtocol[],
+  test: SnapshotProtocol[],
+  asOf: string,
+  model: ModelConstants,
+): { full: number; base: number } {
+  const rates = new Map<string, { live: number; total: number }>();
+  const cats = new Map<string, { live: number; total: number }>();
+  let liveTotal = 0;
+  for (const p of train) {
+    const b = ageBand(ageDays(asOf, p.listed_at));
+    const r = rates.get(b) ?? { live: 0, total: 0 };
+    r.total++;
+    if (isPreToken(p) === false) r.live++;
+    rates.set(b, r);
+    const key = p.category ?? 'Other';
+    const cr = cats.get(key) ?? { live: 0, total: 0 };
+    cr.total++;
+    if (isPreToken(p) === false) cr.live++;
+    cats.set(key, cr);
+    if (isPreToken(p) === false) liveTotal++;
+  }
+  const base = liveTotal / train.length;
+  const shrink = (key: string): number => {
+    const r = cats.get(key);
+    if (r === undefined) return 1;
+    const f =
+      ((r.live + model.odds_shrink_k * base) / (r.total + model.odds_shrink_k)) / base;
+    return Math.min(model.factor_cap, Math.max(model.factor_floor, f));
+  };
+  let fullSum = 0;
+  let baseSum = 0;
+  for (const p of test) {
+    const y = isPreToken(p) ? 0 : 1;
+    const r = rates.get(ageBand(ageDays(asOf, p.listed_at)));
+    const band = r !== undefined && r.total > 0 ? r.live / r.total : base;
+    const pr = Math.min(
+      model.odds_cap,
+      Math.max(model.odds_floor, band * shrink(p.category ?? 'Other')),
+    );
+    fullSum += (pr - y) * (pr - y);
+    baseSum += (base - y) * (base - y);
+  }
+  return { full: fullSum / test.length, base: baseSum / test.length };
+}
+
 /** Build the launch-odds model from the snapshot's own record. */
 export function oddsModel(snapshot: Snapshot, model: ModelConstants): OddsModel {
   const bands = new Map<string, { live: number; total: number }>();
@@ -657,19 +718,20 @@ export function oddsModel(snapshot: Snapshot, model: ModelConstants): OddsModel 
   });
   const catFactors = new Map<string, number>();
   for (const [key, r] of cats) {
-    if (r.total < model.min_category_for_factor) {
-      catFactors.set(key, 1);
-    } else {
-      catFactors.set(
-        key,
-        Math.min(model.factor_cap, Math.max(model.factor_floor, r.live / r.total / overallRate)),
-      );
-    }
+    const shrunk =
+      ((r.live + model.odds_shrink_k * overallRate) / (r.total + model.odds_shrink_k)) /
+      overallRate;
+    catFactors.set(
+      key,
+      Math.min(model.factor_cap, Math.max(model.factor_floor, shrunk)),
+    );
   }
   const aHalf = snapshot.protocols.filter((p) => slugParity(p.slug) === 0);
   const bHalf = snapshot.protocols.filter((p) => slugParity(p.slug) === 1);
   const ab = brierFor(aHalf, bHalf, snapshot.as_of);
   const ba = brierFor(bHalf, aHalf, snapshot.as_of);
+  const fab = brierForFull(aHalf, bHalf, snapshot.as_of, model);
+  const fba = brierForFull(bHalf, aHalf, snapshot.as_of, model);
   const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
   return {
     bandRates,
@@ -679,6 +741,9 @@ export function oddsModel(snapshot: Snapshot, model: ModelConstants): OddsModel 
     brier_age_ab: round4(ab.age),
     brier_age_ba: round4(ba.age),
     brier_base: round4((ab.base + ba.base) / 2),
+    brier_full_ab: round4(fab.full),
+    brier_full_ba: round4(fba.full),
+    brier_full_base: round4((fab.base + fba.base) / 2),
   };
 }
 
@@ -1233,6 +1298,9 @@ export function buildRadar(
       brier_age_ab: odds.brier_age_ab,
       brier_age_ba: odds.brier_age_ba,
       brier_base: odds.brier_base,
+      brier_full_ab: odds.brier_full_ab,
+      brier_full_ba: odds.brier_full_ba,
+      brier_full_base: odds.brier_full_base,
     },
     universe: {
       total: snapshot.protocols.length,

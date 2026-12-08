@@ -9,7 +9,7 @@
   if (!DATA) return;
   var app = document.getElementById('board');
   var M = DATA.model;
-  var state = { q: '', category: 'all', chain: 'all', tab: 'pre-token', sort: 'expected', dir: -1, selected: null, watch: false, gw: M.growth_weight, ms: 1 };
+  var state = { q: '', category: 'all', chain: 'all', tab: 'pre-token', sort: 'expected', dir: -1, selected: null, watch: false, gw: M.growth_weight, ms: 1, compare: [] };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -305,6 +305,13 @@
         ? el('span', { class: 'badge watch', text: 'Watchlist' })
         : el('span', { class: 'badge early', text: 'Early find' });
       var verdict = el('span', { class: 'verdict verdict-' + r.farm_verdict.toLowerCase(), text: r.farm_verdict });
+      var inCompare = state.compare.indexOf(r.slug) >= 0;
+      var cmpBtn = el('button', {
+        class: 'cmp-btn', type: 'button',
+        'aria-pressed': inCompare ? 'true' : 'false',
+        text: inCompare ? 'Comparing ✓' : 'Compare',
+        onclick: function (e) { e.stopPropagation(); toggleCompare(r.slug); }
+      });
       var tr = el('tr', {
         'data-selected': state.selected === r.slug ? 'true' : 'false',
         tabindex: '0',
@@ -314,7 +321,8 @@
         el('td', { class: 'num', text: String(r.rank) }),
         el('td', null, el('div', { class: 'name' },
           el('b', null, el('span', { text: r.name }), badge),
-          el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
+          el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') }),
+          cmpBtn
         )),
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
         el('td', { class: 'num ' + growthClass, text: growth }),
@@ -384,7 +392,7 @@
       ),
       el('p', { class: 'sub', text: 'Multiple: the geometric blend of a robust (Huber) log-log size curve fitted on this snapshot\u2019s ' + f.live_n + ' live-token protocols (log mcap = ' + f.curve_a + ' + ' + f.curve_b + ' x log TVL) and the category\u2019s own median mcap/TVL (snapshot median ' + DATA.overall_multiple + 'x where a category has fewer than ' + M.min_category_sample + ' live protocols), clamped to ' + M.multiple_floor + '\u2013' + M.multiple_cap + 'x. Maturity rises over the first ' + Math.round(M.maturity_peak_days / 365) + ' years with no token, then fades toward ' + M.maturity_tail_floor + 'x by year five. Breadth adds ' + (M.breadth_per_chain * 100) + '% per extra chain, up to ' + M.breadth_max_chains + '. Age is the time since the protocol was first listed; an unlisted age uses ' + M.unknown_age_days + ' days.' }),
       el('h3', { text: 'Held-out tests, not just a formula' }),
-      el('p', { class: 'sub', text: 'The size curve was validated by split-half fitting: fit on one half of the live-token protocols (by slug parity), test on the other, both ways round. Median absolute error on the market cap: blend ' + f.split_ab.blend_med_pct_err + '% / ' + f.split_ba.blend_med_pct_err + '%, fitted curve ' + f.split_ab.curve_med_pct_err + '% / ' + f.split_ba.curve_med_pct_err + '%, category median alone ' + f.split_ab.median_med_pct_err + '% / ' + f.split_ba.median_med_pct_err + '%. The blend lands within 2x of the true market cap for ' + Math.round(f.split_ab.blend_within_2x * 100) + '% / ' + Math.round(f.split_ba.blend_within_2x * 100) + '% of held-out protocols (median log error ' + f.split_ab.blend_med_log_err + ' / ' + f.split_ba.blend_med_log_err + '). The launch odds were validated the same way: the age curve predicts whether a protocol has a token with a Brier score of ' + o.brier_age_ab + ' / ' + o.brier_age_ba + ' against ' + o.brier_base + ' for the base rate alone (lower is better).' }),
+      el('p', { class: 'sub', text: 'The size curve was validated by split-half fitting: fit on one half of the live-token protocols (by slug parity), test on the other, both ways round. Median absolute error on the market cap: blend ' + f.split_ab.blend_med_pct_err + '% / ' + f.split_ba.blend_med_pct_err + '%, fitted curve ' + f.split_ab.curve_med_pct_err + '% / ' + f.split_ba.curve_med_pct_err + '%, category median alone ' + f.split_ab.median_med_pct_err + '% / ' + f.split_ba.median_med_pct_err + '%. The blend lands within 2x of the true market cap for ' + Math.round(f.split_ab.blend_within_2x * 100) + '% / ' + Math.round(f.split_ba.blend_within_2x * 100) + '% of held-out protocols (median log error ' + f.split_ab.blend_med_log_err + ' / ' + f.split_ba.blend_med_log_err + '). The launch odds were validated the same way: the age curve predicts whether a protocol has a token with a Brier score of ' + o.brier_age_ab + ' / ' + o.brier_age_ba + ' against ' + o.brier_base + ' for the base rate alone (lower is better). The full age-and-category odds (band rate times the category factor, shrunk toward the snapshot rate with ' + M.odds_shrink_k + ' pseudo-counts) score ' + o.brier_full_ab + ' / ' + o.brier_full_ba + ' against ' + o.brier_full_base + ' for the base rate. The board\u2019s launch odds then turn the cohort rate into one protocol\u2019s eventual-launch chance: the forward step is a stated assumption, not a fitted number \u2014 a band that has already launched at the plateau rate leaves its stragglers at the 0.05 floor.' }),
       el('h3', { text: 'Farm economics' }),
       el('p', { class: 'sub', text: 'A farm\u2019s expected value is implied x launch odds x ' + Math.round(DATA.farm_assumptions.pool_share * 100) + '% (the share of the implied value assumed to go to farmers) split among about ' + DATA.farm_assumptions.farmers.toLocaleString('en-US') + ' farmers. Gas is $' + DATA.farm_assumptions.gas_base_usd + ' plus $' + DATA.farm_assumptions.gas_per_week_usd + ' a week; hours are 0.5 plus a sixth of an hour a week. Verdict: Farm at $' + DATA.farm_assumptions.farm_threshold_per_hour + ' an hour or more after gas, Watch at $' + DATA.farm_assumptions.watch_threshold_per_hour + ' or more, else Skip. The assumptions are stated so a reader can redo the arithmetic.' })
     );
@@ -409,6 +417,50 @@
       el('h2', { text: 'Giants, quarantined' }),
       el('p', { class: 'sub', text: 'A protocol this big trades at a far smaller multiple than the small ones: the fitted curve says so, and a category median taken mostly from small protocols would overstate it. These rows use the curve multiple alone, never the blend.' }),
       el('ul', { class: 'giants' }, items)
+    );
+  }
+
+  // Compare up to three rows side by side. Picking a fourth replaces the first, so the
+  // panel never grows past the three the feature is named for.
+  function toggleCompare(slug) {
+    var i = state.compare.indexOf(slug);
+    if (i >= 0) state.compare.splice(i, 1);
+    else {
+      if (state.compare.length >= 3) state.compare.shift();
+      state.compare.push(slug);
+    }
+    render();
+  }
+
+  function comparePanel() {
+    if (state.compare.length === 0) return null;
+    var picked = state.compare.map(function (slug) {
+      return DATA.rows.filter(function (r) { return r.slug === slug; })[0];
+    }).filter(function (r) { return !!r; });
+    if (picked.length === 0) return null;
+    var metric = function (label, fn) {
+      return el('tr', null, el('th', { scope: 'row', text: label }),
+        picked.map(function (r) { return el('td', { class: 'num', text: fn(r) }); }));
+    };
+    return el('section', { class: 'panel compare' },
+      el('h2', { text: 'Compare ' + picked.length + ' of 3' }),
+      el('p', { class: 'sub', text: 'Pick rows from the board with the Compare button to set them side by side. Picking a fourth replaces the first.' }),
+      el('div', { class: 'table-wrap' },
+        el('table', null,
+          el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Metric' }),
+            picked.map(function (r) { return el('th', { scope: 'col', text: r.name }); }))),
+          el('tbody', null,
+            metric('Rank', function (r) { return String(r.rank); }),
+            metric('Expected value', function (r) { return fmtUsd(r.implied_value_usd); }),
+            metric('TVL', function (r) { return fmtUsd(r.tvl_usd); }),
+            metric('Launch odds', function (r) { return Math.round(r.launch_odds * 100) + '%'; }),
+            metric('Multiple', function (r) { return fmtNum(r.multiple, 3) + 'x'; }),
+            metric('Farm', function (r) { return r.farm_verdict + ' · $' + Math.round(r.farm_net_per_hour) + '/h'; }),
+            metric('Rank range', function (r) { return r.rank_range[0] + '–' + r.rank_range[1]; })
+          )
+        )
+      ),
+      el('button', { class: 'chip-btn', type: 'button', text: 'Clear comparison', onclick: function () { state.compare = []; render(); } })
     );
   }
 
@@ -483,6 +535,8 @@
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') {
+      var cmp = comparePanel();
+      if (cmp) shell.appendChild(cmp);
       shell.appendChild(universePanel());
       var giants = giantsPanel();
       if (giants) shell.appendChild(giants);
